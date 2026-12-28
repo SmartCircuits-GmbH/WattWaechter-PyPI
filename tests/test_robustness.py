@@ -196,3 +196,15 @@ async def test_led_files_missing() -> None:
     async with _device(_json(body)) as host, Wattwaechter(host) as client:
         assert (await client.led()).status is LedStatus("FILES_MISSING")
     assert LedStatus("FILES_MISSING") is not LedStatus.UNKNOWN
+
+
+async def test_rate_limit_is_a_connection_error() -> None:
+    """Callers that handle the connection error cover the rate limit as well."""
+    async with (
+        _device(_busy(429, "3")) as host,
+        Wattwaechter(host, max_retries=1) as client,
+    ):
+        with pytest.raises(WattwaechterConnectionError) as exc_info:
+            await client.alive()
+    assert isinstance(exc_info.value, WattwaechterRateLimitError)
+    assert exc_info.value.retry_after == 3

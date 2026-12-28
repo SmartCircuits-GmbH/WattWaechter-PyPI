@@ -15,8 +15,12 @@ class WattwaechterAuthenticationError(WattwaechterError):
     """Error when authentication fails (invalid or missing token)."""
 
 
-class WattwaechterRateLimitError(WattwaechterError):
-    """Error when the device rate limit is exceeded."""
+class WattwaechterRateLimitError(WattwaechterConnectionError):
+    """Error when the device rate limit is exceeded.
+
+    A temporary condition like a busy device (503), so callers that handle
+    WattwaechterConnectionError cover it as well.
+    """
 
     def __init__(self, message: str, retry_after: int | None = None) -> None:
         """Initialize with optional retry-after hint."""
