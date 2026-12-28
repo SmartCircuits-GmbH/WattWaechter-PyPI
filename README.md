@@ -127,7 +127,7 @@ client = Wattwaechter("192.168.1.100", max_retries=1)
 
 ## Using with Home Assistant
 
-This library is the foundation for the [WattWächter Home Assistant integration](https://github.com/SmartCircuits-GmbH/WattWaechter_HA_Integration). You can pass an existing `aiohttp.ClientSession`:
+This library is the foundation for the [WattWächter integration](https://www.home-assistant.io/integrations/wattwaechter) in Home Assistant. You can pass an existing `aiohttp.ClientSession`:
 
 ```python
 from aio_wattwaechter import Wattwaechter
