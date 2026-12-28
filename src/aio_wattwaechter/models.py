@@ -603,14 +603,19 @@ class CaCertActionResponse:
 
 
 class MqttState(StrEnum):
-    """MQTT connection state."""
+    """MQTT connection state. Unknown states parse as ``UNKNOWN``."""
 
+    UNKNOWN = "UNKNOWN"
     OFF = "OFF"
     INIT = "INIT"
     CONNECTING = "CONNECTING"
     CONNECTED = "CONNECTED"
     WAIT_RETRY = "WAIT_RETRY"
     FAILED = "FAILED"
+
+    @classmethod
+    def _missing_(cls, value: object) -> MqttState:
+        return cls.UNKNOWN
 
 
 @dataclass(frozen=True)

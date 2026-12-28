@@ -14,6 +14,7 @@ from aio_wattwaechter import (
     WattwaechterConnectionError,
     WattwaechterRateLimitError,
 )
+from aio_wattwaechter.models import MqttState
 
 HEAD = (
     b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
@@ -144,3 +145,43 @@ async def test_no_wait_after_last_attempt(status: int, error: type[Exception]) -
         with pytest.raises(error):
             await client.alive()
         assert time.monotonic() - start < 2
+
+
+def _json(body: bytes) -> Reply:
+    """Reply with a JSON body."""
+
+    async def reply(writer: asyncio.StreamWriter) -> None:
+        writer.write(HEAD % len(body) + body)
+        await writer.drain()
+
+    return reply
+
+
+@pytest.mark.parametrize(
+    ("body", "call"),
+    [
+        (b"[]", lambda c: c.alive()),
+        (b"[]", lambda c: c.reboot()),
+        (b"null", lambda c: c.settings()),
+        (b'{"foo": 1}', lambda c: c.led()),
+        (b'{"error": "x"}', lambda c: c.timezones()),
+        (b'{"success": true}', lambda c: c.generate_tokens()),
+        (b'{"gw": {"coils": "x"}}', lambda c: c.meter_data()),
+    ],
+)
+async def test_unexpected_json(
+    body: bytes, call: Callable[[Wattwaechter], Awaitable[object]]
+) -> None:
+    """JSON of an unexpected shape raises WattwaechterConnectionError."""
+    async with _device(_json(body)) as host, Wattwaechter(host) as client:
+        with pytest.raises(WattwaechterConnectionError):
+            await call(client)
+
+
+async def test_unknown_mqtt_state() -> None:
+    """A state from newer firmware parses as UNKNOWN."""
+    body = b'{"enabled": true, "state": "SOMETHING_NEW"}'
+    async with _device(_json(body)) as host, Wattwaechter(host) as client:
+        status = await client.mqtt_status()
+    assert status.state is MqttState.UNKNOWN
+    assert not status.connected
