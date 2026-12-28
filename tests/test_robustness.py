@@ -14,7 +14,7 @@ from aio_wattwaechter import (
     WattwaechterConnectionError,
     WattwaechterRateLimitError,
 )
-from aio_wattwaechter.models import MqttState
+from aio_wattwaechter.models import LedStatus, MqttState
 
 HEAD = (
     b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
@@ -185,3 +185,14 @@ async def test_unknown_mqtt_state() -> None:
         status = await client.mqtt_status()
     assert status.state is MqttState.UNKNOWN
     assert not status.connected
+
+
+async def test_led_files_missing() -> None:
+    """Missing files on the device have a status of their own."""
+    body = (
+        b'{"status": "FILES_MISSING", "priority": 8, "color": "red",'
+        b' "mode": "blink", "enabled": true}'
+    )
+    async with _device(_json(body)) as host, Wattwaechter(host) as client:
+        assert (await client.led()).status is LedStatus("FILES_MISSING")
+    assert LedStatus("FILES_MISSING") is not LedStatus.UNKNOWN

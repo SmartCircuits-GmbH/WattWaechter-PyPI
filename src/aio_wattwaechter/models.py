@@ -98,6 +98,9 @@ class LedStatus(StrEnum):
     ADAPTER_FAULT = "ADAPTER_FAULT"
     """Gas/water devices, firmware 1.3.3: the sensor adapter is missing or
     belongs to the other GW variant. The LED blinks red fast."""
+    FILES_MISSING = "FILES_MISSING"
+    """Files are missing on the device. The LED blinks red fast. Reported by
+    newer firmware only."""
     RESET_PENDING = "RESET_PENDING"
 
     @classmethod
