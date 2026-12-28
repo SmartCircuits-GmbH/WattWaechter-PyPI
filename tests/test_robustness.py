@@ -1,0 +1,108 @@
+"""Tests against a local server for broken and unusual responses."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+
+import pytest
+
+from aio_wattwaechter import (
+    Wattwaechter,
+    WattwaechterConnectionError,
+)
+
+HEAD = (
+    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+    b"Content-Length: %d\r\n\r\n"
+)
+Reply = Callable[[asyncio.StreamWriter], Awaitable[None]]
+
+
+@asynccontextmanager
+async def _device(reply: Reply) -> AsyncIterator[str]:
+    """Serve one scripted reply per connection and yield host:port."""
+
+    async def handle(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            await reply(writer)
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    try:
+        yield f"127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    finally:
+        server.close()
+
+
+CALLS = [
+    lambda c: c.system_info(),
+    lambda c: c.timezones(),
+    lambda c: c.logs_ram(),
+    lambda c: c.logs_rawdump(),
+]
+CALL_IDS = ["json", "timezones", "text", "bytes"]
+
+
+@pytest.mark.parametrize("call", CALLS, ids=CALL_IDS)
+async def test_connection_lost_in_body(
+    call: Callable[[Wattwaechter], Awaitable[object]],
+) -> None:
+    """A connection cut within the body raises WattwaechterConnectionError."""
+
+    async def reply(writer: asyncio.StreamWriter) -> None:
+        writer.write(HEAD % 500 + b'{"esp":')
+        await writer.drain()
+
+    async with _device(reply) as host, Wattwaechter(host) as client:
+        with pytest.raises(WattwaechterConnectionError, match="reading the response"):
+            await call(client)
+
+
+@pytest.mark.parametrize("call", CALLS, ids=CALL_IDS)
+async def test_stall_in_body(
+    call: Callable[[Wattwaechter], Awaitable[object]],
+) -> None:
+    """A device that stops sending within the body runs into the request timeout."""
+    done = asyncio.Event()
+
+    async def reply(writer: asyncio.StreamWriter) -> None:
+        writer.write(HEAD % 500 + b'{"esp":')
+        await writer.drain()
+        await done.wait()
+
+    async with (
+        _device(reply) as host,
+        Wattwaechter(host, request_timeout=1) as client,
+    ):
+        start = time.monotonic()
+        try:
+            with pytest.raises(WattwaechterConnectionError):
+                await asyncio.wait_for(call(client), 5)
+        finally:
+            done.set()
+        assert time.monotonic() - start < 4
+
+
+async def test_long_body_beyond_request_timeout() -> None:
+    """A long body that keeps coming is not cut off by the request timeout."""
+    chunk = b"x" * 100
+
+    async def reply(writer: asyncio.StreamWriter) -> None:
+        writer.write(HEAD % (len(chunk) * 5))
+        for _ in range(5):
+            writer.write(chunk)
+            await writer.drain()
+            await asyncio.sleep(0.4)
+
+    async with (
+        _device(reply) as host,
+        Wattwaechter(host, request_timeout=1) as client,
+    ):
+        assert await client.logs_ram() == (chunk * 5).decode()

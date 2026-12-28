@@ -53,6 +53,9 @@ from .models import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# Upper limit for a whole request including a long body (logs, history). A device
+# that stops sending is detected earlier, after the request timeout.
+BODY_TIMEOUT = 300
 DEFAULT_TIMEOUT = 10
 OTA_START_TIMEOUT = 30
 
@@ -136,6 +139,10 @@ class Wattwaechter:
                     resp = await session.request(
                         method,
                         url,
+                        timeout=aiohttp.ClientTimeout(
+                            total=BODY_TIMEOUT,
+                            sock_read=timeout or self._request_timeout,
+                        ),
                         headers=self._headers(require_auth),
                         json=json_data,
                         params=params,
@@ -146,6 +153,7 @@ class Wattwaechter:
                 ) from err
 
             if resp.status not in (429, 503):
+                await self._read_body(resp)
                 return resp
 
             # Retry on rate limit or device busy
@@ -165,6 +173,18 @@ class Wattwaechter:
 
         assert last_err is not None
         raise last_err
+
+    async def _read_body(self, resp: aiohttp.ClientResponse) -> None:
+        """Read the whole body; aiohttp keeps it for json(), text() and read().
+
+        The connection can still break or stall after the headers.
+        """
+        try:
+            await resp.read()
+        except (TimeoutError, aiohttp.ClientError) as err:
+            raise WattwaechterConnectionError(
+                f"Connection to {self._host} lost while reading the response: {err}"
+            ) from err
 
     def _handle_error_status(self, resp: aiohttp.ClientResponse, path: str) -> None:
         """Raise appropriate exceptions for HTTP error status codes."""
