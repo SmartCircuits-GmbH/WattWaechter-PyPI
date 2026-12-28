@@ -12,6 +12,7 @@ import pytest
 from aio_wattwaechter import (
     Wattwaechter,
     WattwaechterConnectionError,
+    WattwaechterRateLimitError,
 )
 
 HEAD = (
@@ -106,3 +107,40 @@ async def test_long_body_beyond_request_timeout() -> None:
         Wattwaechter(host, request_timeout=1) as client,
     ):
         assert await client.logs_ram() == (chunk * 5).decode()
+
+
+def _busy(status: int, retry_after: str) -> Reply:
+    """Reply with a status and a Retry-After header."""
+
+    async def reply(writer: asyncio.StreamWriter) -> None:
+        writer.write(
+            f"HTTP/1.1 {status} Busy\r\nContent-Length: 0\r\n"
+            f"Retry-After: {retry_after}\r\n\r\n".encode()
+        )
+        await writer.drain()
+
+    return reply
+
+
+async def test_retry_after_not_a_number() -> None:
+    """A Retry-After that is a date does not raise ValueError."""
+    reply = _busy(429, "Wed, 21 Oct 2026 07:28:00 GMT")
+    async with _device(reply) as host, Wattwaechter(host, max_retries=1) as client:
+        with pytest.raises(WattwaechterRateLimitError):
+            await client.alive()
+
+
+@pytest.mark.parametrize(
+    ("status", "error"),
+    [(429, WattwaechterRateLimitError), (503, WattwaechterConnectionError)],
+)
+async def test_no_wait_after_last_attempt(status: int, error: type[Exception]) -> None:
+    """The last attempt raises at once instead of waiting for nothing."""
+    async with (
+        _device(_busy(status, "3")) as host,
+        Wattwaechter(host, max_retries=1) as client,
+    ):
+        start = time.monotonic()
+        with pytest.raises(error):
+            await client.alive()
+        assert time.monotonic() - start < 2

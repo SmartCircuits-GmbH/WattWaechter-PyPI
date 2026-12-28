@@ -158,17 +158,19 @@ class Wattwaechter:
 
             # Retry on rate limit or device busy
             retry_after = resp.headers.get("Retry-After")
-            wait = int(retry_after) if retry_after else (attempt + 1)
-            _LOGGER.debug(
-                "Request to %s returned %s, retrying in %ss (attempt %d/%d)",
-                path, resp.status, wait, attempt + 1, self._max_retries,
-            )
+            wait = _parse_retry_after(retry_after, attempt + 1)
             last_err = WattwaechterRateLimitError(
                 "Rate limit exceeded", retry_after=wait
             ) if resp.status == 429 else WattwaechterConnectionError(
                 f"Device busy (503), retry after {wait}s"
             )
             resp.release()
+            if attempt + 1 == self._max_retries:
+                break
+            _LOGGER.debug(
+                "Request to %s returned %s, retrying in %ss (attempt %d/%d)",
+                path, resp.status, wait, attempt + 1, self._max_retries,
+            )
             await asyncio.sleep(wait)
 
         assert last_err is not None
@@ -631,3 +633,11 @@ class Wattwaechter:
         """Close the session if we created it."""
         if self._close_session and self._session and not self._session.closed:
             await self._session.close()
+
+
+def _parse_retry_after(value: str | None, default: int) -> int:
+    """Parse a Retry-After header in seconds, default if missing or not a number."""
+    try:
+        return max(0, int(value)) if value else default
+    except ValueError:
+        return default
