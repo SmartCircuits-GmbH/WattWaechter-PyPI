@@ -98,6 +98,9 @@ class LedStatus(StrEnum):
     ADAPTER_FAULT = "ADAPTER_FAULT"
     """Gas/water devices, firmware 1.3.3: the sensor adapter is missing or
     belongs to the other GW variant. The LED blinks red fast."""
+    FILES_MISSING = "FILES_MISSING"
+    """Files are missing on the device. The LED blinks red fast. Reported by
+    newer firmware only."""
     RESET_PENDING = "RESET_PENDING"
 
     @classmethod
@@ -603,14 +606,19 @@ class CaCertActionResponse:
 
 
 class MqttState(StrEnum):
-    """MQTT connection state."""
+    """MQTT connection state. Unknown states parse as ``UNKNOWN``."""
 
+    UNKNOWN = "UNKNOWN"
     OFF = "OFF"
     INIT = "INIT"
     CONNECTING = "CONNECTING"
     CONNECTED = "CONNECTED"
     WAIT_RETRY = "WAIT_RETRY"
     FAILED = "FAILED"
+
+    @classmethod
+    def _missing_(cls, value: object) -> MqttState:
+        return cls.UNKNOWN
 
 
 @dataclass(frozen=True)

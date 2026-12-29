@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any
+from collections.abc import Callable
+from typing import Any, TypeVar
 
 import aiohttp
 
@@ -53,6 +54,9 @@ from .models import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# Upper limit for a whole request including a long body (logs, history). A device
+# that stops sending is detected earlier, after the request timeout.
+BODY_TIMEOUT = 300
 DEFAULT_TIMEOUT = 10
 OTA_START_TIMEOUT = 30
 
@@ -136,6 +140,10 @@ class Wattwaechter:
                     resp = await session.request(
                         method,
                         url,
+                        timeout=aiohttp.ClientTimeout(
+                            total=BODY_TIMEOUT,
+                            sock_read=timeout or self._request_timeout,
+                        ),
                         headers=self._headers(require_auth),
                         json=json_data,
                         params=params,
@@ -146,25 +154,40 @@ class Wattwaechter:
                 ) from err
 
             if resp.status not in (429, 503):
+                await self._read_body(resp)
                 return resp
 
             # Retry on rate limit or device busy
             retry_after = resp.headers.get("Retry-After")
-            wait = int(retry_after) if retry_after else (attempt + 1)
-            _LOGGER.debug(
-                "Request to %s returned %s, retrying in %ss (attempt %d/%d)",
-                path, resp.status, wait, attempt + 1, self._max_retries,
-            )
+            wait = _parse_retry_after(retry_after, attempt + 1)
             last_err = WattwaechterRateLimitError(
                 "Rate limit exceeded", retry_after=wait
             ) if resp.status == 429 else WattwaechterConnectionError(
                 f"Device busy (503), retry after {wait}s"
             )
             resp.release()
+            if attempt + 1 == self._max_retries:
+                break
+            _LOGGER.debug(
+                "Request to %s returned %s, retrying in %ss (attempt %d/%d)",
+                path, resp.status, wait, attempt + 1, self._max_retries,
+            )
             await asyncio.sleep(wait)
 
         assert last_err is not None
         raise last_err
+
+    async def _read_body(self, resp: aiohttp.ClientResponse) -> None:
+        """Read the whole body; aiohttp keeps it for json(), text() and read().
+
+        The connection can still break or stall after the headers.
+        """
+        try:
+            await resp.read()
+        except (TimeoutError, aiohttp.ClientError) as err:
+            raise WattwaechterConnectionError(
+                f"Connection to {self._host} lost while reading the response: {err}"
+            ) from err
 
     def _handle_error_status(self, resp: aiohttp.ClientResponse, path: str) -> None:
         """Raise appropriate exceptions for HTTP error status codes."""
@@ -228,11 +251,15 @@ class Wattwaechter:
 
         try:
             data: dict[str, Any] = await resp.json()
-            return data
         except (aiohttp.ContentTypeError, ValueError) as err:
             raise WattwaechterConnectionError(
                 f"Invalid JSON response from {path}: {err}"
             ) from err
+        if not isinstance(data, dict):
+            raise WattwaechterConnectionError(
+                f"Invalid JSON response from {path}: not an object"
+            )
+        return data
 
     async def _request_text(
         self,
@@ -272,7 +299,7 @@ class Wattwaechter:
         GET /api/v1/system/alive
         """
         data = await self._request("GET", "/system/alive", require_auth=False)
-        return _parse_alive(data)
+        return _convert(_parse_alive, data)
 
     async def system_info(self) -> SystemInfo:
         """Get system diagnostic information.
@@ -280,7 +307,7 @@ class Wattwaechter:
         GET /api/v1/system/info
         """
         data = await self._request("GET", "/system/info")
-        return _parse_system_info(data)
+        return _convert(_parse_system_info, data)
 
     async def led(self) -> LedInfo:
         """Get current LED status.
@@ -288,7 +315,7 @@ class Wattwaechter:
         GET /api/v1/system/led
         """
         data = await self._request("GET", "/system/led")
-        return _parse_led_info(data)
+        return _convert(_parse_led_info, data)
 
     async def selftest(self) -> SelfTestResult:
         """Run IR transceiver self-test (~2 seconds).
@@ -297,7 +324,7 @@ class Wattwaechter:
         Not available on gas/water devices (WattwaechterNotFoundError).
         """
         data = await self._request("POST", "/system/selftest")
-        return _parse_self_test(data)
+        return _convert(_parse_self_test, data)
 
     async def wifi_scan(self, *, refresh: bool = False) -> WifiScanResponse:
         """Scan for available WiFi networks.
@@ -308,7 +335,7 @@ class Wattwaechter:
         data = await self._request(
             "GET", "/system/wifi_scan", require_auth=False, params=params
         )
-        return _parse_wifi_scan(data)
+        return _convert(_parse_wifi_scan, data)
 
     async def timezones(self) -> list[TimezoneEntry]:
         """Get all supported timezones.
@@ -328,7 +355,7 @@ class Wattwaechter:
             raise WattwaechterConnectionError(
                 f"Invalid JSON response from /system/timezones: {err}"
             ) from err
-        return _parse_timezones(data)
+        return _convert(_parse_timezones, data)
 
     async def reboot(self) -> bool:
         """Reboot the device (requires WRITE token).
@@ -349,7 +376,7 @@ class Wattwaechter:
         data = await self._request("GET", "/history/latest")
         if not data:
             return None
-        return _parse_meter_data(data)
+        return _convert(_parse_meter_data, data)
 
     async def history_high_res(self, date: str) -> HighResHistory:
         """Get 15-minute resolution history for a specific date.
@@ -370,7 +397,7 @@ class Wattwaechter:
                 import_total_kwh=0.0,
                 export_total_kwh=0.0,
             )
-        return _parse_high_res_history(data)
+        return _convert(_parse_high_res_history, data)
 
     async def history_low_res(self, start: str, days: int) -> LowResHistory:
         """Get daily resolution history over a date range.
@@ -390,7 +417,7 @@ class Wattwaechter:
             return LowResHistory(
                 start=start, items=[], import_total_kwh=0.0, export_total_kwh=0.0
             )
-        return _parse_low_res_history(data)
+        return _convert(_parse_low_res_history, data)
 
     # --- Log endpoints ---
 
@@ -436,7 +463,7 @@ class Wattwaechter:
         The device checks for updates on its own; this reads the cached result.
         """
         data = await self._request("GET", "/ota/check")
-        return _parse_ota_check(data)
+        return _convert(_parse_ota_check, data)
 
     async def ota_start(self) -> bool:
         """Start the OTA firmware update (requires WRITE token).
@@ -460,7 +487,7 @@ class Wattwaechter:
         Note: Passwords are excluded from the response.
         """
         data = await self._request("GET", "/settings")
-        return _parse_settings(data)
+        return _convert(_parse_settings, data)
 
     async def update_settings(self, settings: dict[str, Any]) -> dict[str, Any]:
         """Update device settings (requires WRITE token).
@@ -489,7 +516,7 @@ class Wattwaechter:
         Tokens are pending until confirmed within 60 seconds.
         """
         data = await self._request("POST", "/auth/tokens/generate")
-        return _parse_token_generate(data)
+        return _convert(_parse_token_generate, data)
 
     async def confirm_tokens(self, new_write_token: str) -> bool:
         """Confirm and activate pending tokens (requires WRITE token).
@@ -525,7 +552,7 @@ class Wattwaechter:
         GET /api/v1/mqtt/ca
         """
         data = await self._request("GET", "/mqtt/ca")
-        return _parse_ca_cert_status(data)
+        return _convert(_parse_ca_cert_status, data)
 
     async def mqtt_ca_upload(self, certificate: str) -> CaCertActionResponse:
         """Upload a custom CA certificate for MQTT TLS (requires WRITE token).
@@ -538,7 +565,7 @@ class Wattwaechter:
         data = await self._request(
             "POST", "/mqtt/ca", json_data={"certificate": certificate}
         )
-        return _parse_ca_cert_action(data)
+        return _convert(_parse_ca_cert_action, data)
 
     async def mqtt_ca_delete(self) -> CaCertActionResponse:
         """Delete the custom CA certificate (requires WRITE token).
@@ -547,7 +574,7 @@ class Wattwaechter:
         Raises WattwaechterNotFoundError if no custom certificate exists.
         """
         data = await self._request("DELETE", "/mqtt/ca")
-        return _parse_ca_cert_action(data)
+        return _convert(_parse_ca_cert_action, data)
 
     # --- MQTT status endpoint ---
 
@@ -559,7 +586,7 @@ class Wattwaechter:
         useful for diagnosing MQTT connection issues.
         """
         data = await self._request("GET", "/mqtt/status")
-        return _parse_mqtt_status(data)
+        return _convert(_parse_mqtt_status, data)
 
     # --- Modbus TCP endpoint ---
 
@@ -572,7 +599,7 @@ class Wattwaechter:
         current values and OBIS mapping.
         """
         data = await self._request("GET", "/modbus/status")
-        return _parse_modbus_status(data)
+        return _convert(_parse_modbus_status, data)
 
     # --- Cloud pairing endpoints ---
 
@@ -611,3 +638,26 @@ class Wattwaechter:
         """Close the session if we created it."""
         if self._close_session and self._session and not self._session.closed:
             await self._session.close()
+
+
+_T = TypeVar("_T")
+
+
+def _convert(  # noqa: UP047 - type parameters need Python 3.12
+    parser: Callable[[Any], _T], data: object
+) -> _T:
+    """Run a parser; JSON of an unexpected shape raises WattwaechterConnectionError."""
+    try:
+        return parser(data)
+    except (AttributeError, KeyError, TypeError, ValueError) as err:
+        raise WattwaechterConnectionError(
+            f"Unexpected response from the device: {err!r}"
+        ) from err
+
+
+def _parse_retry_after(value: str | None, default: int) -> int:
+    """Parse a Retry-After header in seconds, default if missing or not a number."""
+    try:
+        return max(0, int(value)) if value else default
+    except ValueError:
+        return default
